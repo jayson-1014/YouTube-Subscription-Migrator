@@ -24,7 +24,7 @@ import {
   BookOpen,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { GoogleProfile, GoogleTokens, Subscription, AppConfig } from "./types";
+import { GoogleProfile, GoogleTokens, Subscription, AppConfig, Playlist } from "./types";
 
 // Helper to access localStorage safely in sandboxed iframe environments
 const safeStorage = {
@@ -68,6 +68,15 @@ export default function App() {
   const [fetchingSubs, setFetchingSubs] = useState(false);
   const [subsTotalCount, setSubsTotalCount] = useState(0);
   const [nextPageToken, setNextPageToken] = useState<string | null>(null);
+
+  // Playlist Migration Queue State
+  const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const [fetchingPlaylists, setFetchingPlaylists] = useState(false);
+  const [playlistsTotalCount, setPlaylistsTotalCount] = useState(0);
+  const [nextPlaylistPageToken, setNextPlaylistPageToken] = useState<string | null>(null);
+
+  // UI Tabs
+  const [activeTab, setActiveTab] = useState<"subscriptions" | "playlists">("subscriptions");
 
   // Filter and Search UI values
   const [searchQuery, setSearchQuery] = useState("");
@@ -266,13 +275,86 @@ export default function App() {
   };
 
   // Triggers once Source Tokens are assigned
+  // Fetch playlists from source account
+  const handleFetchPlaylists = async (loadMore = false) => {
+    if (!sourceTokens) return;
+    setFetchingPlaylists(true);
+    addLog(loadMore ? "Loading more playlists..." : "Fetching playlists from source account...", "info");
+
+    try {
+      const res = await fetch("/api/youtube/list-playlists", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: sourceTokens.access_token,
+          refreshToken: sourceTokens.refresh_token,
+          pageToken: loadMore ? nextPlaylistPageToken : undefined,
+        }),
+      });
+
+      if (!res.ok) {
+        const errorText = await res.text();
+        let parsedErr: any = {};
+        try { parsedErr = JSON.parse(errorText); } catch (_) {}
+        if (parsedErr.newTokens) {
+          setSourceTokens(parsedErr.newTokens);
+          safeStorage.setItem("yt_source_tokens", JSON.stringify(parsedErr.newTokens));
+        }
+        let errMsg = parsedErr.details || parsedErr.error || errorText;
+        throw new Error(errMsg);
+      }
+
+      const data = await res.json();
+      if (data.newTokens) {
+        setSourceTokens(data.newTokens);
+        safeStorage.setItem("yt_source_tokens", JSON.stringify(data.newTokens));
+      }
+      const rawItems = data.items || [];
+
+      const fetchedPlaylists: Playlist[] = rawItems.map((item: any) => ({
+        id: item.id,
+        title: item.snippet?.title || "Unknown Playlist",
+        description: item.snippet?.description || "",
+        thumbnail: item.snippet?.thumbnails?.default?.url || "",
+        itemCount: item.contentDetails?.itemCount || 0,
+        status: "pending",
+        selected: true,
+      }));
+
+      if (loadMore) {
+        setPlaylists((prev) => {
+          const existingIds = prev.map((p) => p.id);
+          const filteredNew = fetchedPlaylists.filter((p) => !existingIds.includes(p.id));
+          return [...prev, ...filteredNew];
+        });
+      } else {
+        setPlaylists(fetchedPlaylists);
+      }
+
+      setPlaylistsTotalCount((prev) => (loadMore ? prev : data.pageInfo?.totalResults || fetchedPlaylists.length));
+      setNextPlaylistPageToken(data.nextPageToken || null);
+
+      addLog(`Loaded ${fetchedPlaylists.length} playlists.`, "success");
+    } catch (e: any) {
+      console.error(e);
+      addLog(`Error loading playlists: ${e.message}`, "error");
+    } finally {
+      setFetchingPlaylists(false);
+    }
+  };
+
+  // Triggers once Source Tokens are assigned
   useEffect(() => {
     if (sourceTokens) {
       handleFetchSubscriptions(false);
+      handleFetchPlaylists(false);
     } else {
       setSubscriptions([]);
       setSubsTotalCount(0);
       setNextPageToken(null);
+      setPlaylists([]);
+      setPlaylistsTotalCount(0);
+      setNextPlaylistPageToken(null);
     }
   }, [sourceTokens]);
 
@@ -416,6 +498,30 @@ export default function App() {
     );
   };
 
+  const handleToggleSelectAllPlaylists = () => {
+    const allSelected = filteredPlaylists.every((p) => p.selected);
+    setPlaylists((prev) =>
+      prev.map((p) => {
+        const matchesQuery = p.title.toLowerCase().includes(searchQuery.toLowerCase());
+        const matchesFilter =
+          statusFilter === "all" ||
+          (statusFilter === "selected" && p.selected) ||
+          p.status === statusFilter;
+
+        if (matchesQuery && matchesFilter) {
+          return { ...p, selected: !allSelected };
+        }
+        return p;
+      })
+    );
+  };
+
+  const togglePlaylistSelect = (playlistId: string) => {
+    setPlaylists((prev) =>
+      prev.map((p) => (p.id === playlistId ? { ...p, selected: !p.selected } : p))
+    );
+  };
+
   // Process Subscription Transfer Engine (Async loops with throttled rate-limiting delays)
   const startMigration = async () => {
     if (!destTokens) {
@@ -519,6 +625,140 @@ export default function App() {
     addLog("Stopping subscription copy processes...", "warning");
   };
 
+  const stopPlaylistMigration = () => {
+    setIsMigrating(false);
+    isMigratingRef.current = false;
+    addLog("Stopping playlist copy processes...", "warning");
+  };
+
+  const startPlaylistMigration = async () => {
+    if (!destTokens) {
+      addLog("Connect your Destination account before launching copy.", "warning");
+      return;
+    }
+
+    const pendingQueue = playlists.filter((p) => p.selected && p.status === "pending");
+    if (pendingQueue.length === 0) {
+      addLog("No pending playlist selections selected to copy.", "warning");
+      return;
+    }
+
+    setIsMigrating(true);
+    isMigratingRef.current = true;
+    addLog(`Initiating playlist copying for ${pendingQueue.length} playlists...`, "info");
+
+    for (let i = 0; i < playlists.length; i++) {
+      if (!isMigratingRef.current) {
+        addLog("Copy process paused by user.", "warning");
+        break;
+      }
+
+      const playlist = playlists[i];
+      if (!playlist.selected || playlist.status !== "pending") continue;
+
+      setMigrationIndex(i);
+      updatePlaylistStatus(playlist.id, "migrating");
+      addLog(`Creating playlist: "${playlist.title}" on destination channel...`, "info");
+
+      if (!destTokens) {
+        updatePlaylistStatus(playlist.id, "failed", "Destination account disconnected");
+        setIsMigrating(false);
+        break;
+      }
+
+      try {
+        const createRes = await fetch("/api/youtube/create-playlist", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: destTokens.access_token,
+            refreshToken: destTokens.refresh_token,
+            title: playlist.title,
+            description: playlist.description
+          })
+        });
+
+        const createData = await createRes.json();
+        if (createData.newTokens) {
+          setDestTokens(createData.newTokens);
+          safeStorage.setItem("yt_dest_tokens", JSON.stringify(createData.newTokens));
+        }
+
+        if (!createRes.ok) throw new Error(createData.message || createData.details || "Failed to create playlist");
+        const newPlaylistId = createData.data.id;
+        addLog(`Successfully created playlist "${playlist.title}". Fetching items...`, "success");
+
+        let itemsPageToken = null;
+        let allItems: any[] = [];
+        do {
+          const itemsRes = await fetch("/api/youtube/list-playlist-items", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              token: sourceTokens.access_token,
+              refreshToken: sourceTokens.refresh_token,
+              playlistId: playlist.id,
+              pageToken: itemsPageToken
+            })
+          });
+          const itemsData = await itemsRes.json();
+          if (itemsData.newTokens) {
+            setSourceTokens(itemsData.newTokens);
+            safeStorage.setItem("yt_source_tokens", JSON.stringify(itemsData.newTokens));
+          }
+          if (!itemsRes.ok) throw new Error(itemsData.message || "Failed to fetch playlist items");
+          
+          allItems = allItems.concat(itemsData.items || []);
+          itemsPageToken = itemsData.nextPageToken;
+        } while (itemsPageToken && isMigratingRef.current);
+
+        addLog(`Adding ${allItems.length} videos to destination playlist...`, "info");
+        let insertedCount = 0;
+        for (const item of allItems) {
+          if (!isMigratingRef.current) break;
+          const videoId = item.snippet?.resourceId?.videoId;
+          if (!videoId) continue;
+
+          const insertRes = await fetch("/api/youtube/insert-playlist-item", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              token: destTokens.access_token,
+              refreshToken: destTokens.refresh_token,
+              playlistId: newPlaylistId,
+              videoId
+            })
+          });
+
+          const insertData = await insertRes.json();
+          if (insertData.newTokens) {
+            setDestTokens(insertData.newTokens);
+            safeStorage.setItem("yt_dest_tokens", JSON.stringify(insertData.newTokens));
+          }
+
+          if (insertRes.ok) insertedCount++;
+          
+          await new Promise((resolve) => setTimeout(resolve, delayMs / 3));
+        }
+
+        updatePlaylistStatus(playlist.id, "success");
+        addLog(`✓ Successfully cloned playlist "${playlist.title}" with ${insertedCount} videos!`, "success");
+
+      } catch (err: any) {
+        updatePlaylistStatus(playlist.id, "failed", err.message || "Network Error");
+        addLog(`❌ Error migrating playlist ${playlist.title}: ${err.message}`, "error");
+      }
+
+      if (i < playlists.length - 1 && isMigratingRef.current) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+
+    setIsMigrating(false);
+    isMigratingRef.current = false;
+    addLog("Playlist copying finished.", "info");
+  };
+
   const updateSubscriptionStatus = (
     channelId: string,
     status: Subscription["status"],
@@ -529,8 +769,19 @@ export default function App() {
     );
   };
 
+  const updatePlaylistStatus = (
+    playlistId: string,
+    status: Playlist["status"],
+    error?: string
+  ) => {
+    setPlaylists((prev) =>
+      prev.map((p) => (p.id === playlistId ? { ...p, status, error } : p))
+    );
+  };
+
   const handleResetStatuses = () => {
     setSubscriptions((prev) => prev.map((s) => ({ ...s, status: "pending", error: undefined })));
+    setPlaylists((prev) => prev.map((p) => ({ ...p, status: "pending", error: undefined })));
     addLog("States reset to pending for all active items.", "info");
   };
 
@@ -546,17 +797,30 @@ export default function App() {
     });
   }, [subscriptions, searchQuery, statusFilter]);
 
+  const filteredPlaylists = useMemo(() => {
+    return playlists.filter((p) => {
+      const matchesSearch = p.title.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchesFilter =
+        statusFilter === "all" ||
+        (statusFilter === "selected" && p.selected) ||
+        p.status === statusFilter;
+      return matchesSearch && matchesFilter;
+    });
+  }, [playlists, searchQuery, statusFilter]);
+
   const stats = useMemo(() => {
-    const total = subscriptions.length;
-    const selected = subscriptions.filter((s) => s.selected).length;
-    const success = subscriptions.filter((s) => s.status === "success").length;
-    const skipped = subscriptions.filter((s) => s.status === "already_subscribed").length;
-    const failed = subscriptions.filter((s) => s.status === "failed").length;
-    const pending = subscriptions.filter((s) => s.status === "pending" && s.selected).length;
+    const list = activeTab === "subscriptions" ? subscriptions : playlists;
+    const total = list.length;
+    const selected = list.filter((item) => item.selected).length;
+    const success = list.filter((item) => item.status === "success").length;
+    // @ts-ignore
+    const skipped = list.filter((item) => item.status === "already_subscribed").length;
+    const failed = list.filter((item) => item.status === "failed").length;
+    const pending = list.filter((item) => item.status === "pending" && item.selected).length;
     const processed = success + skipped + failed;
     const progressPercent = selected > 0 ? Math.round((processed / selected) * 100) : 0;
     return { total, selected, success, skipped, failed, pending, processed, progressPercent };
-  }, [subscriptions]);
+  }, [subscriptions, playlists, activeTab]);
 
   const copyToClipboard = (text: string, label: string) => {
     navigator.clipboard.writeText(text);
@@ -802,49 +1066,69 @@ export default function App() {
                 )}
               </div>
 
-              {/* Source Channel subscriptions container */}
+              {/* Source Queue container */}
               <div className="flex-1 overflow-hidden flex flex-col p-5 bg-white">
+                <div className="flex border-b border-slate-200 mb-4 px-1 shrink-0 gap-4">
+                  <button
+                    onClick={() => setActiveTab("subscriptions")}
+                    className={`pb-2 text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer border-b-2 ${
+                      activeTab === "subscriptions" ? "text-slate-800 border-red-600" : "text-slate-400 border-transparent hover:text-slate-600"
+                    }`}
+                  >
+                    Subscriptions ({subscriptions.length})
+                  </button>
+                  <button
+                    onClick={() => setActiveTab("playlists")}
+                    className={`pb-2 text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer border-b-2 ${
+                      activeTab === "playlists" ? "text-slate-800 border-red-600" : "text-slate-400 border-transparent hover:text-slate-600"
+                    }`}
+                  >
+                    Playlists ({playlists.length})
+                  </button>
+                </div>
+                
                 <div className="flex justify-between items-center mb-4 px-1 shrink-0">
                   <span className="text-xs font-bold uppercase text-slate-400 tracking-wider">
-                    Source Queue ({subscriptions.length})
+                    Source Queue
                   </span>
-                  {sourceProfile && subscriptions.length > 0 && (
+                  {sourceProfile && ((activeTab === "subscriptions" && subscriptions.length > 0) || (activeTab === "playlists" && playlists.length > 0)) && (
                     <button
-                      onClick={handleToggleSelectAll}
+                      onClick={activeTab === "subscriptions" ? handleToggleSelectAll : handleToggleSelectAllPlaylists}
                       className="text-xs font-semibold text-blue-600 hover:text-blue-800 tracking-wide uppercase cursor-pointer"
-                      id="btn-select-all"
                     >
                       Select All
                     </button>
                   )}
                 </div>
 
-                {/* Subscriptions Scroll Pane */}
+                {/* Subscriptions / Playlists Scroll Pane */}
                 <div className="flex-1 overflow-y-auto space-y-2 pr-1">
                   {!sourceProfile ? (
                     <div className="h-full flex flex-col items-center justify-center text-center p-6 bg-slate-50 border border-slate-100">
                       <Youtube className="w-8 h-8 text-slate-300 mb-2 fill-current" />
                       <p className="text-xs text-slate-400 leading-relaxed font-semibold">
-                        Sign in to active accounts to retrieve channels queue.
+                        Sign in to active accounts to retrieve queue.
                       </p>
                     </div>
-                  ) : fetchingSubs && subscriptions.length === 0 ? (
+                  ) : (activeTab === "subscriptions" && fetchingSubs && subscriptions.length === 0) || (activeTab === "playlists" && fetchingPlaylists && playlists.length === 0) ? (
                     <div className="h-full flex flex-col items-center justify-center">
                       <Loader2 className="w-6 h-6 animate-spin text-red-600" />
-                      <span className="text-xs text-slate-400 mt-2 font-medium">Fetching Channel Data...</span>
+                      <span className="text-xs text-slate-400 mt-2 font-medium">Fetching Data...</span>
                     </div>
-                  ) : subscriptions.length === 0 ? (
+                  ) : (activeTab === "subscriptions" && subscriptions.length === 0) || (activeTab === "playlists" && playlists.length === 0) ? (
                     <div className="h-full flex flex-col items-center justify-center text-center p-6 bg-slate-50 border border-slate-100">
                       <Search className="w-6 h-6 text-slate-300 mb-2" />
-                      <p className="text-xs text-slate-400">No active channel records loaded from YouTube.</p>
+                      <p className="text-xs text-slate-400">No records loaded from YouTube.</p>
                     </div>
                   ) : (
-                    filteredSubscriptions.map((sub) => (
+                    (activeTab === "subscriptions" ? filteredSubscriptions : filteredPlaylists).map((item: any) => {
+                      const id = activeTab === "subscriptions" ? item.channelId : item.id;
+                      return (
                       <div
-                        key={sub.channelId}
-                        onClick={() => toggleSelect(sub.channelId)}
+                        key={id}
+                        onClick={() => activeTab === "subscriptions" ? toggleSelect(id) : togglePlaylistSelect(id)}
                         className={`flex items-center justify-between p-3 border shrink-0 transition select-none cursor-pointer ${
-                          sub.selected
+                          item.selected
                             ? "bg-slate-50/80 border-slate-300"
                             : "bg-white border-slate-200/80 opacity-[0.55]"
                         }`}
@@ -852,55 +1136,68 @@ export default function App() {
                         <div className="flex items-center gap-3 min-w-0">
                           <input
                             type="checkbox"
-                            checked={sub.selected}
+                            checked={item.selected}
                             onChange={() => {}} // Controlled by container click
                             className="rounded-none border-slate-300 text-red-600 focus:ring-red-600 w-3.5 h-3.5 cursor-pointer accent-red-650"
                           />
                           <img
-                            src={sub.thumbnail}
-                            alt={sub.title}
+                            src={item.thumbnail}
+                            alt={item.title}
                             className="w-7 h-7 rounded-full border border-slate-100 shrink-0"
                             referrerPolicy="no-referrer"
                           />
-                          <div className="min-w-0 text-left">
-                            <span className="font-bold text-slate-800 block truncate text-xs">
-                              {sub.title}
+                          <div className="min-w-0 text-left flex-1">
+                            <span className="font-bold text-slate-800 block truncate text-xs" title={item.title}>
+                              {item.title}
                             </span>
+                            {activeTab === "playlists" && (
+                              <span className="text-[10px] text-slate-500 block truncate">{item.itemCount} items</span>
+                            )}
                           </div>
                         </div>
 
                         {/* Badges and marks */}
                         <div className="shrink-0 flex items-center">
-                          {sub.status === "pending" && (
+                          {item.status === "pending" && (
                             <span className="w-2 h-2 rounded-full bg-slate-300"></span>
                           )}
-                          {sub.status === "migrating" && (
+                          {item.status === "migrating" && (
                             <Loader2 className="w-3 h-3 animate-spin text-red-600" />
                           )}
-                          {sub.status === "success" && (
-                            <span className="w-2 h-2 rounded-full bg-emerald-500" title="Successfully Subscribed"></span>
+                          {item.status === "success" && (
+                            <span className="w-2 h-2 rounded-full bg-emerald-500" title="Successfully Subscribed/Cloned"></span>
                           )}
-                          {sub.status === "already_subscribed" && (
+                          {item.status === "already_subscribed" && (
                             <span className="w-2 h-2 rounded-full bg-blue-500" title="Already Subscribed"></span>
                           )}
-                          {sub.status === "failed" && (
-                            <span className="w-2 h-2 rounded-full bg-rose-500" title={sub.error}></span>
+                          {item.status === "failed" && (
+                            <span className="w-2 h-2 rounded-full bg-rose-500" title={item.error}></span>
                           )}
                         </div>
                       </div>
-                    ))
+                    )})
                   )}
                 </div>
 
                 {/* Sub scrolling pagination trigger */}
-                {nextPageToken && sourceProfile && (
+                {activeTab === "subscriptions" && nextPageToken && sourceProfile && (
                   <button
                     onClick={() => handleFetchSubscriptions(true)}
                     disabled={fetchingSubs}
                     className="w-full mt-3 border border-slate-200 bg-slate-50 py-2 hover:bg-slate-100 text-[11px] font-bold uppercase tracking-wider text-slate-500 transition cursor-pointer flex items-center justify-center gap-2"
                   >
                     {fetchingSubs ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                    Load More Accounts
+                    Load More Subscriptions
+                  </button>
+                )}
+                {activeTab === "playlists" && nextPlaylistPageToken && sourceProfile && (
+                  <button
+                    onClick={() => handleFetchPlaylists(true)}
+                    disabled={fetchingPlaylists}
+                    className="w-full mt-3 border border-slate-200 bg-slate-50 py-2 hover:bg-slate-100 text-[11px] font-bold uppercase tracking-wider text-slate-500 transition cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    {fetchingPlaylists ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    Load More Playlists
                   </button>
                 )}
               </div>
@@ -952,16 +1249,18 @@ export default function App() {
 
                 <div className="text-center max-w-xs px-2 mb-4 shrink-0">
                   <h2 className="text-base font-bold text-slate-800 uppercase tracking-wide">
-                    {isMigrating ? "Copying Subscriptions..." : "System Idle"}
+                    {isMigrating ? `Copying ${activeTab === 'subscriptions' ? 'Subscriptions' : 'Playlists'}...` : "System Idle"}
                   </h2>
                   <p className="text-xs text-slate-400 mt-1 truncate font-mono">
-                    {isMigrating && subscriptions[migrationIndex]
+                    {isMigrating && activeTab === "subscriptions" && subscriptions[migrationIndex]
                       ? `Target ID: ${subscriptions[migrationIndex].channelId}`
-                      : "Ready to clone subscriptions"}
+                      : isMigrating && activeTab === "playlists" && playlists[migrationIndex]
+                      ? `Target ID: ${playlists[migrationIndex].id}`
+                      : `Ready to clone ${activeTab}`}
                   </p>
                 </div>
 
-                {/* Subscriptions delay custom setting parameters */}
+                {/* Throttling custom setting parameters */}
                 <div className="w-full max-w-xs space-y-2 px-4 mb-6 shrink-0 text-left">
                   <div className="flex justify-between text-[11px] font-bold text-slate-400 uppercase tracking-wider">
                     <span>Throttling Interlock</span>
@@ -983,18 +1282,16 @@ export default function App() {
                 <div className="w-full px-4 space-y-2 shrink-0">
                   {!isMigrating ? (
                     <button
-                      onClick={startMigration}
+                      onClick={activeTab === 'subscriptions' ? startMigration : startPlaylistMigration}
                       disabled={!destProfile || !sourceProfile || stats.pending === 0}
                       className="w-full py-4 bg-slate-900 text-white font-bold uppercase tracking-[0.2em] shadow-sm hover:bg-black transition-colors rounded-none text-xs disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                      id="btn-start-migration"
                     >
-                      Copy Subscriptions
+                      Copy {activeTab}
                     </button>
                   ) : (
                     <button
-                      onClick={stopMigration}
+                      onClick={activeTab === 'subscriptions' ? stopMigration : stopPlaylistMigration}
                       className="w-full py-4 bg-red-600 text-white font-bold uppercase tracking-[0.2em] shadow-sm hover:bg-red-700 transition-colors rounded-none text-xs cursor-pointer"
-                      id="btn-stop-migration"
                     >
                       Pause Copy Process
                     </button>
@@ -1002,9 +1299,8 @@ export default function App() {
 
                   <button
                     onClick={handleResetStatuses}
-                    disabled={isMigrating || subscriptions.length === 0}
+                    disabled={isMigrating || (activeTab === "subscriptions" ? subscriptions.length === 0 : playlists.length === 0)}
                     className="w-full py-2 border border-slate-200 hover:border-slate-350 bg-white text-slate-500 hover:text-slate-800 font-bold uppercase tracking-wider text-[10px] transition rounded-none disabled:opacity-45 cursor-pointer"
-                    id="btn-reset-migration"
                   >
                     Reset Status Indicators
                   </button>
@@ -1014,7 +1310,7 @@ export default function App() {
               {/* Progress dynamic percentage bars */}
               <div className="w-full bg-white border border-slate-200 p-5 shrink-0 select-none">
                 <div className="flex justify-between text-[10px] font-bold uppercase text-slate-400 tracking-wider mb-2">
-                  <span>Subscription Copy Progress</span>
+                  <span>{activeTab === 'subscriptions' ? 'Subscription' : 'Playlist'} Copy Progress</span>
                   <span>
                     {stats.processed} / {stats.selected} Completed
                   </span>

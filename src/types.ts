@@ -28,3 +28,14 @@ export interface AppConfig {
   clientId: string;
   appUrl: string;
 }
+
+export interface Playlist {
+  id: string; // The playlist ID
+  title: string; // Playlist title
+  description: string; // Playlist description
+  thumbnail: string; // Playlist thumbnail URL
+  itemCount: number; // Number of items in playlist
+  status: "pending" | "migrating" | "success" | "failed";
+  error?: string;
+  selected?: boolean;
+}

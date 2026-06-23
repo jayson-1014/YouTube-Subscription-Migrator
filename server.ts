@@ -491,6 +491,93 @@ async function startServer() {
     }
   });
 
+  // 6. Proxy API to fetch Source account playlists
+  app.post("/api/youtube/list-playlists", async (req, res) => {
+    const { token, refreshToken, pageToken } = req.body;
+    if (!token && !refreshToken) return res.status(400).json({ error: "Access token required" });
+
+    try {
+      const urlParams = new URLSearchParams({ part: "snippet,contentDetails", mine: "true", maxResults: "50" });
+      if (pageToken) urlParams.append("pageToken", pageToken);
+
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch(`https://www.googleapis.com/youtube/v3/playlists?${urlParams.toString()}`, {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+      });
+
+      if (!response.ok) return res.status(response.status).json({ error: "API failed", details: await response.text(), newTokens });
+      const data = await response.json();
+      if (newTokens) data.newTokens = newTokens;
+      res.json(data);
+    } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
+  });
+
+  // 7. Proxy API to fetch videos in a specific playlist
+  app.post("/api/youtube/list-playlist-items", async (req, res) => {
+    const { token, refreshToken, playlistId, pageToken } = req.body;
+    if ((!token && !refreshToken) || !playlistId) return res.status(400).json({ error: "Token and playlistId required" });
+
+    try {
+      const urlParams = new URLSearchParams({ part: "snippet", playlistId, maxResults: "50" });
+      if (pageToken) urlParams.append("pageToken", pageToken);
+
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch(`https://www.googleapis.com/youtube/v3/playlistItems?${urlParams.toString()}`, {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+      });
+
+      if (!response.ok) return res.status(response.status).json({ error: "API failed", details: await response.text(), newTokens });
+      const data = await response.json();
+      if (newTokens) data.newTokens = newTokens;
+      res.json(data);
+    } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
+  });
+
+  // 8. Proxy API to create a playlist on the destination account
+  app.post("/api/youtube/create-playlist", async (req, res) => {
+    const { token, refreshToken, title, description } = req.body;
+    if ((!token && !refreshToken) || !title) return res.status(400).json({ error: "Token and title required" });
+
+    try {
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch("https://www.googleapis.com/youtube/v3/playlists?part=snippet", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ snippet: { title, description: description || "" } }),
+        });
+      });
+
+      if (!response.ok) return res.status(response.status).json({ error: "API failed", details: await response.text(), newTokens });
+      const data = await response.json();
+      res.json({ success: true, data, newTokens });
+    } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
+  });
+
+  // 9. Proxy API to insert a video into a playlist on the destination account
+  app.post("/api/youtube/insert-playlist-item", async (req, res) => {
+    const { token, refreshToken, playlistId, videoId } = req.body;
+    if ((!token && !refreshToken) || !playlistId || !videoId) return res.status(400).json({ error: "Token, playlistId, and videoId required" });
+
+    try {
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch("https://www.googleapis.com/youtube/v3/playlistItems?part=snippet", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ snippet: { playlistId, resourceId: { kind: "youtube#video", videoId } } }),
+        });
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        return res.status(response.status).json({ error: "API failed", details: errText, newTokens });
+      }
+      const data = await response.json();
+      res.json({ success: true, data, newTokens });
+    } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
+  });
+
   // Vite development or production routing middleware
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
