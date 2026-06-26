@@ -4,6 +4,7 @@ import {
   ArrowRight,
   CheckCircle2,
   XCircle,
+  Trash2,
   AlertCircle,
   Loader2,
   Search,
@@ -472,6 +473,43 @@ export default function App() {
   useEffect(() => {
     logsEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
+
+  const handleUnsubscribeSource = async (e: React.MouseEvent, subscriptionId: string, channelTitle: string) => {
+    e.stopPropagation();
+    if (!sourceTokens) return;
+    if (!window.confirm(`Are you sure you want to unsubscribe from ${channelTitle} on your source account?`)) return;
+
+    try {
+      addLog(`Unsubscribing from ${channelTitle}...`, "info");
+      
+      const response = await fetch(`${config?.appUrl}/api/youtube/unsubscribe`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: sourceTokens.access_token,
+          refreshToken: sourceTokens.refresh_token,
+          subscriptionId: subscriptionId
+        })
+      });
+
+      const data = await response.json();
+      if (data.newTokens) {
+        safeStorage.setItem("yt_source_tokens", JSON.stringify(data.newTokens));
+        setSourceTokens(data.newTokens);
+      }
+
+      if (!response.ok) {
+        addLog(`Failed to unsubscribe from ${channelTitle}: ${data.error || 'Unknown error'}`, "error");
+        return;
+      }
+
+      addLog(`Successfully unsubscribed from ${channelTitle}`, "success");
+      setSubscriptions(prev => prev.filter(sub => sub.id !== subscriptionId));
+      setSubsTotalCount(prev => Math.max(0, prev - 1));
+    } catch (error: any) {
+      addLog(`Error unsubscribing from ${channelTitle}: ${error.message}`, "error");
+    }
+  };
 
   // Multi-selection Queue Helpers
   const handleToggleSelectAll = () => {
@@ -1157,7 +1195,16 @@ export default function App() {
                         </div>
 
                         {/* Badges and marks */}
-                        <div className="shrink-0 flex items-center">
+                        <div className="shrink-0 flex items-center gap-2">
+                          {activeTab === "subscriptions" && (
+                            <button
+                              onClick={(e) => handleUnsubscribeSource(e, item.id, item.title)}
+                              className="text-slate-400 hover:text-red-500 transition-colors p-1 rounded hover:bg-red-50"
+                              title="Unsubscribe"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
                           {item.status === "pending" && (
                             <span className="w-2 h-2 rounded-full bg-slate-300"></span>
                           )}

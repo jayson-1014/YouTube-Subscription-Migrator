@@ -491,6 +491,43 @@ async function startServer() {
     }
   });
 
+  // Proxy API to Unsubscribe a channel
+  app.delete("/api/youtube/unsubscribe", async (req, res) => {
+    const { token, refreshToken, subscriptionId } = req.body;
+
+    if ((!token && !refreshToken) || !subscriptionId) {
+      return res.status(400).json({ error: "Access token/refresh token and subscriptionId are required" });
+    }
+
+    try {
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch(
+          `https://www.googleapis.com/youtube/v3/subscriptions?id=${subscriptionId}`,
+          {
+            method: "DELETE",
+            headers: {
+              Authorization: `Bearer ${activeToken}`,
+            },
+          }
+        );
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        return res.status(response.status).json({
+          error: "Failed to unsubscribe",
+          details: errText,
+          newTokens,
+        });
+      }
+
+      res.json({ success: true, newTokens });
+    } catch (error: any) {
+      console.error("Unsubscribe proxy error:", error);
+      res.status(500).json({ error: "Proxy server error", details: error.message });
+    }
+  });
+
   // 6. Proxy API to fetch Source account playlists
   app.post("/api/youtube/list-playlists", async (req, res) => {
     const { token, refreshToken, pageToken } = req.body;
