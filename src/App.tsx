@@ -482,7 +482,7 @@ export default function App() {
     try {
       addLog(`Unsubscribing from ${channelTitle}...`, "info");
       
-      const response = await fetch(`${config?.appUrl}/api/youtube/unsubscribe`, {
+      const response = await fetch(`/api/youtube/unsubscribe`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
