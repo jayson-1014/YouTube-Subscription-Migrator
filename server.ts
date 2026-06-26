@@ -81,12 +81,8 @@ async function startServer() {
     const stateStr = Buffer.from(JSON.stringify(stateObj)).toString("base64url");
 
     // Scope rules: 
-    // Source: Needs to read active YouTube subscriptions
-    // Destination: Needs to manage subscriptions (we use 'https://www.googleapis.com/auth/youtube' for full write permissions)
-    const scope =
-      role === "source"
-        ? "https://www.googleapis.com/auth/youtube.readonly"
-        : "https://www.googleapis.com/auth/youtube";
+    // Destination and Source both need full permissions if they want to unsubscribe/subscribe
+    const scope = "https://www.googleapis.com/auth/youtube";
 
     const params = new URLSearchParams({
       client_id: clientId,
@@ -612,6 +608,91 @@ async function startServer() {
       }
       const data = await response.json();
       res.json({ success: true, data, newTokens });
+    } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
+  });
+
+  // 10. Proxy API to fetch Liked Videos from the source account
+  app.post("/api/youtube/list-liked-videos", async (req, res) => {
+    const { token, refreshToken, pageToken } = req.body;
+    if (!token && !refreshToken) return res.status(400).json({ error: "Access token required" });
+
+    try {
+      const urlParams = new URLSearchParams({ part: "snippet,contentDetails", myRating: "like", maxResults: "50" });
+      if (pageToken) urlParams.append("pageToken", pageToken);
+
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch(`https://www.googleapis.com/youtube/v3/videos?${urlParams.toString()}`, {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+      });
+
+      if (!response.ok) return res.status(response.status).json({ error: "API failed", details: await response.text(), newTokens });
+      const data = await response.json();
+      if (newTokens) data.newTokens = newTokens;
+      res.json(data);
+    } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
+  });
+
+  // 11. Proxy API to like a video on the destination account
+  app.post("/api/youtube/like-video", async (req, res) => {
+    const { token, refreshToken, videoId } = req.body;
+    if ((!token && !refreshToken) || !videoId) return res.status(400).json({ error: "Token and videoId required" });
+
+    try {
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch(`https://www.googleapis.com/youtube/v3/videos/rate?id=${videoId}&rating=like`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        return res.status(response.status).json({ error: "API failed", details: errText, newTokens });
+      }
+      res.json({ success: true, newTokens });
+    } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
+  });
+
+  // 12. Proxy API to delete a playlist on the source account
+  app.delete("/api/youtube/delete-playlist", async (req, res) => {
+    const { token, refreshToken, playlistId } = req.body;
+    if ((!token && !refreshToken) || !playlistId) return res.status(400).json({ error: "Token and playlistId required" });
+
+    try {
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch(`https://www.googleapis.com/youtube/v3/playlists?id=${playlistId}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        return res.status(response.status).json({ error: "API failed", details: errText, newTokens });
+      }
+      res.json({ success: true, newTokens });
+    } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
+  });
+
+  // 13. Proxy API to unlike a video on the source account
+  app.delete("/api/youtube/unlike-video", async (req, res) => {
+    const { token, refreshToken, videoId } = req.body;
+    if ((!token && !refreshToken) || !videoId) return res.status(400).json({ error: "Token and videoId required" });
+
+    try {
+      const { response, newTokens } = await runWithAuth(token, refreshToken, async (activeToken) => {
+        return fetch(`https://www.googleapis.com/youtube/v3/videos/rate?id=${videoId}&rating=none`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        return res.status(response.status).json({ error: "API failed", details: errText, newTokens });
+      }
+      res.json({ success: true, newTokens });
     } catch (error: any) { res.status(500).json({ error: "Proxy error", details: error.message }); }
   });
 

@@ -39,3 +39,13 @@ export interface Playlist {
   error?: string;
   selected?: boolean;
 }
+
+export interface Video {
+  id: string; // The video ID
+  title: string;
+  channelTitle: string;
+  thumbnail: string;
+  status: "pending" | "migrating" | "success" | "already_liked" | "failed";
+  error?: string;
+  selected?: boolean;
+}

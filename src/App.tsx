@@ -25,7 +25,7 @@ import {
   BookOpen,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { GoogleProfile, GoogleTokens, Subscription, AppConfig, Playlist } from "./types";
+import { GoogleProfile, GoogleTokens, Subscription, AppConfig, Playlist, Video } from "./types";
 
 // Helper to access localStorage safely in sandboxed iframe environments
 const safeStorage = {
@@ -76,8 +76,14 @@ export default function App() {
   const [playlistsTotalCount, setPlaylistsTotalCount] = useState(0);
   const [nextPlaylistPageToken, setNextPlaylistPageToken] = useState<string | null>(null);
 
+  // Liked Videos Migration Queue State
+  const [likedVideos, setLikedVideos] = useState<Video[]>([]);
+  const [fetchingLikedVideos, setFetchingLikedVideos] = useState(false);
+  const [likedVideosTotalCount, setLikedVideosTotalCount] = useState(0);
+  const [nextLikedVideosPageToken, setNextLikedVideosPageToken] = useState<string | null>(null);
+
   // UI Tabs
-  const [activeTab, setActiveTab] = useState<"subscriptions" | "playlists">("subscriptions");
+  const [activeTab, setActiveTab] = useState<"subscriptions" | "playlists" | "liked">("subscriptions");
 
   // Filter and Search UI values
   const [searchQuery, setSearchQuery] = useState("");
@@ -85,6 +91,9 @@ export default function App() {
 
   // Migration Loop Control State
   const [isMigrating, setIsMigrating] = useState(false);
+  const [isUnsubscribingAll, setIsUnsubscribingAll] = useState(false);
+  const [isDeletingAllPlaylists, setIsDeletingAllPlaylists] = useState(false);
+  const [isUnlikingAllVideos, setIsUnlikingAllVideos] = useState(false);
   const [migrationIndex, setMigrationIndex] = useState(0);
   const [delayMs, setDelayMs] = useState(2000); // Intelligent throttle to bypass anti-spam YouTube triggers
   const isMigratingRef = useRef(false);
@@ -344,11 +353,78 @@ export default function App() {
     }
   };
 
+  const handleFetchLikedVideos = async (loadMore = false) => {
+    if (!sourceTokens) return;
+    setFetchingLikedVideos(true);
+    addLog(loadMore ? "Loading more liked videos..." : "Fetching liked videos from source account...", "info");
+
+    try {
+      const res = await fetch("/api/youtube/list-liked-videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: sourceTokens.access_token,
+          refreshToken: sourceTokens.refresh_token,
+          pageToken: loadMore ? nextLikedVideosPageToken : undefined,
+        }),
+      });
+
+      if (!res.ok) {
+        const errorText = await res.text();
+        let parsedErr: any = {};
+        try { parsedErr = JSON.parse(errorText); } catch (_) {}
+        if (parsedErr.newTokens) {
+          setSourceTokens(parsedErr.newTokens);
+          safeStorage.setItem("yt_source_tokens", JSON.stringify(parsedErr.newTokens));
+        }
+        let errMsg = parsedErr.details || parsedErr.error || errorText;
+        throw new Error(errMsg);
+      }
+
+      const data = await res.json();
+      if (data.newTokens) {
+        setSourceTokens(data.newTokens);
+        safeStorage.setItem("yt_source_tokens", JSON.stringify(data.newTokens));
+      }
+      const rawItems = data.items || [];
+
+      const fetchedVideos: Video[] = rawItems.map((item: any) => ({
+        id: item.id,
+        title: item.snippet?.title || "Unknown Video",
+        channelTitle: item.snippet?.channelTitle || "Unknown Channel",
+        thumbnail: item.snippet?.thumbnails?.default?.url || "",
+        status: "pending",
+        selected: true,
+      }));
+
+      if (loadMore) {
+        setLikedVideos((prev) => {
+          const existingIds = prev.map((v) => v.id);
+          const filteredNew = fetchedVideos.filter((v) => !existingIds.includes(v.id));
+          return [...prev, ...filteredNew];
+        });
+      } else {
+        setLikedVideos(fetchedVideos);
+      }
+
+      setLikedVideosTotalCount((prev) => (loadMore ? prev : data.pageInfo?.totalResults || fetchedVideos.length));
+      setNextLikedVideosPageToken(data.nextPageToken || null);
+
+      addLog(`Loaded ${fetchedVideos.length} liked videos.`, "success");
+    } catch (e: any) {
+      console.error(e);
+      addLog(`Error loading liked videos: ${e.message}`, "error");
+    } finally {
+      setFetchingLikedVideos(false);
+    }
+  };
+
   // Triggers once Source Tokens are assigned
   useEffect(() => {
     if (sourceTokens) {
       handleFetchSubscriptions(false);
       handleFetchPlaylists(false);
+      handleFetchLikedVideos(false);
     } else {
       setSubscriptions([]);
       setSubsTotalCount(0);
@@ -356,6 +432,9 @@ export default function App() {
       setPlaylists([]);
       setPlaylistsTotalCount(0);
       setNextPlaylistPageToken(null);
+      setLikedVideos([]);
+      setLikedVideosTotalCount(0);
+      setNextLikedVideosPageToken(null);
     }
   }, [sourceTokens]);
 
@@ -474,41 +553,159 @@ export default function App() {
     logsEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
 
-  const handleUnsubscribeSource = async (e: React.MouseEvent, subscriptionId: string, channelTitle: string) => {
-    e.stopPropagation();
+
+  const handleUnsubscribeAll = async () => {
     if (!sourceTokens) return;
-    if (!window.confirm(`Are you sure you want to unsubscribe from ${channelTitle} on your source account?`)) return;
-
-    try {
-      addLog(`Unsubscribing from ${channelTitle}...`, "info");
-      
-      const response = await fetch(`/api/youtube/unsubscribe`, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          token: sourceTokens.access_token,
-          refreshToken: sourceTokens.refresh_token,
-          subscriptionId: subscriptionId
-        })
-      });
-
-      const data = await response.json();
-      if (data.newTokens) {
-        safeStorage.setItem("yt_source_tokens", JSON.stringify(data.newTokens));
-        setSourceTokens(data.newTokens);
-      }
-
-      if (!response.ok) {
-        addLog(`Failed to unsubscribe from ${channelTitle}: ${data.error || 'Unknown error'}`, "error");
-        return;
-      }
-
-      addLog(`Successfully unsubscribed from ${channelTitle}`, "success");
-      setSubscriptions(prev => prev.filter(sub => sub.id !== subscriptionId));
-      setSubsTotalCount(prev => Math.max(0, prev - 1));
-    } catch (error: any) {
-      addLog(`Error unsubscribing from ${channelTitle}: ${error.message}`, "error");
+    
+    const selectedSubs = filteredSubscriptions.filter(s => s.selected);
+    if (selectedSubs.length === 0) {
+      alert("No subscriptions selected to unsubscribe.");
+      return;
     }
+
+    if (!window.confirm(`Are you sure you want to unsubscribe from ${selectedSubs.length} selected channels on your source account?`)) return;
+
+    setIsUnsubscribingAll(true);
+    addLog(`Starting batch unsubscribe for ${selectedSubs.length} channels...`, "info");
+
+    for (const sub of selectedSubs) {
+      try {
+        const response = await fetch(`/api/youtube/unsubscribe`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: sourceTokens.access_token,
+            refreshToken: sourceTokens.refresh_token,
+            subscriptionId: sub.id
+          })
+        });
+
+        const data = await response.json();
+        if (data.newTokens) {
+          safeStorage.setItem("yt_source_tokens", JSON.stringify(data.newTokens));
+          setSourceTokens(data.newTokens);
+        }
+
+        if (!response.ok) {
+          addLog(`Failed to unsubscribe from ${sub.title}: ${data.error || 'Unknown error'}`, "error");
+          continue; // Continue with next sub even if one fails
+        }
+
+        addLog(`Successfully unsubscribed from ${sub.title}`, "success");
+        setSubscriptions(prev => prev.filter(s => s.id !== sub.id));
+        setSubsTotalCount(prev => Math.max(0, prev - 1));
+        
+        // Small delay to prevent hitting rate limits too quickly
+        await new Promise(resolve => setTimeout(resolve, 500));
+      } catch (error: any) {
+        addLog(`Error unsubscribing from ${sub.title}: ${error.message}`, "error");
+      }
+    }
+    
+    addLog(`Finished batch unsubscribe operation.`, "info");
+    setIsUnsubscribingAll(false);
+  };
+
+  const handleDeleteAllPlaylists = async () => {
+    if (!sourceTokens) return;
+    
+    const selected = filteredPlaylists.filter(s => s.selected);
+    if (selected.length === 0) {
+      alert("No playlists selected to delete.");
+      return;
+    }
+
+    if (!window.confirm(`Are you sure you want to delete ${selected.length} selected playlists on your source account?`)) return;
+
+    setIsDeletingAllPlaylists(true);
+    addLog(`Starting batch delete for ${selected.length} playlists...`, "info");
+
+    for (const item of selected) {
+      try {
+        const response = await fetch(`/api/youtube/delete-playlist`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: sourceTokens.access_token,
+            refreshToken: sourceTokens.refresh_token,
+            playlistId: item.id
+          })
+        });
+
+        const data = await response.json();
+        if (data.newTokens) {
+          safeStorage.setItem("yt_source_tokens", JSON.stringify(data.newTokens));
+          setSourceTokens(data.newTokens);
+        }
+
+        if (!response.ok) {
+          addLog(`Failed to delete playlist ${item.title}: ${data.error || 'Unknown error'}`, "error");
+          continue;
+        }
+
+        addLog(`Successfully deleted playlist: ${item.title}`, "success");
+        setPlaylists(prev => prev.filter(p => p.id !== item.id));
+        setPlaylistsTotalCount(prev => Math.max(0, prev - 1));
+        
+        await new Promise(resolve => setTimeout(resolve, 500));
+      } catch (error: any) {
+        addLog(`Error deleting playlist ${item.title}: ${error.message}`, "error");
+      }
+    }
+    
+    addLog(`Finished batch playlist delete operation.`, "info");
+    setIsDeletingAllPlaylists(false);
+  };
+
+  const handleUnlikeAllVideos = async () => {
+    if (!sourceTokens) return;
+    
+    const selected = filteredLikedVideos.filter(s => s.selected);
+    if (selected.length === 0) {
+      alert("No liked videos selected to unlike.");
+      return;
+    }
+
+    if (!window.confirm(`Are you sure you want to unlike ${selected.length} selected videos on your source account?`)) return;
+
+    setIsUnlikingAllVideos(true);
+    addLog(`Starting batch unlike for ${selected.length} videos...`, "info");
+
+    for (const item of selected) {
+      try {
+        const response = await fetch(`/api/youtube/unlike-video`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: sourceTokens.access_token,
+            refreshToken: sourceTokens.refresh_token,
+            videoId: item.id
+          })
+        });
+
+        const data = await response.json();
+        if (data.newTokens) {
+          safeStorage.setItem("yt_source_tokens", JSON.stringify(data.newTokens));
+          setSourceTokens(data.newTokens);
+        }
+
+        if (!response.ok) {
+          addLog(`Failed to unlike video ${item.title}: ${data.error || 'Unknown error'}`, "error");
+          continue;
+        }
+
+        addLog(`Successfully unliked video: ${item.title}`, "success");
+        setLikedVideos(prev => prev.filter(v => v.id !== item.id));
+        setLikedVideosTotalCount(prev => Math.max(0, prev - 1));
+        
+        await new Promise(resolve => setTimeout(resolve, 500));
+      } catch (error: any) {
+        addLog(`Error unliking video ${item.title}: ${error.message}`, "error");
+      }
+    }
+    
+    addLog(`Finished batch unlike operation.`, "info");
+    setIsUnlikingAllVideos(false);
   };
 
   // Multi-selection Queue Helpers
@@ -557,6 +754,30 @@ export default function App() {
   const togglePlaylistSelect = (playlistId: string) => {
     setPlaylists((prev) =>
       prev.map((p) => (p.id === playlistId ? { ...p, selected: !p.selected } : p))
+    );
+  };
+
+  const handleToggleSelectAllLikedVideos = () => {
+    const allSelected = filteredLikedVideos.every((v) => v.selected);
+    setLikedVideos((prev) =>
+      prev.map((v) => {
+        const matchesQuery = v.title.toLowerCase().includes(searchQuery.toLowerCase());
+        const matchesFilter =
+          statusFilter === "all" ||
+          (statusFilter === "selected" && v.selected) ||
+          v.status === statusFilter;
+
+        if (matchesQuery && matchesFilter) {
+          return { ...v, selected: !allSelected };
+        }
+        return v;
+      })
+    );
+  };
+
+  const toggleLikedVideoSelect = (videoId: string) => {
+    setLikedVideos((prev) =>
+      prev.map((v) => (v.id === videoId ? { ...v, selected: !v.selected } : v))
     );
   };
 
@@ -797,6 +1018,88 @@ export default function App() {
     addLog("Playlist copying finished.", "info");
   };
 
+  const startLikedVideosMigration = async () => {
+    if (!destTokens) {
+      addLog("Connect your Destination account before launching copy.", "warning");
+      return;
+    }
+
+    const pendingQueue = likedVideos.filter((v) => v.selected && v.status === "pending");
+    if (pendingQueue.length === 0) {
+      addLog("No pending liked videos selected to copy.", "warning");
+      return;
+    }
+
+    setIsMigrating(true);
+    isMigratingRef.current = true;
+    addLog(`Initiating liked videos copying for ${pendingQueue.length} videos...`, "info");
+
+    for (let i = 0; i < likedVideos.length; i++) {
+      if (!isMigratingRef.current) {
+        addLog("Copy process paused by user.", "warning");
+        break;
+      }
+
+      const video = likedVideos[i];
+      if (!video.selected || video.status !== "pending") continue;
+
+      setMigrationIndex(i);
+      updateLikedVideoStatus(video.id, "migrating");
+      addLog(`Liking video: "${video.title}" on destination channel...`, "info");
+
+      if (!destTokens) {
+        updateLikedVideoStatus(video.id, "failed", "Destination account disconnected");
+        setIsMigrating(false);
+        break;
+      }
+
+      try {
+        const likeRes = await fetch("/api/youtube/like-video", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: destTokens.access_token,
+            refreshToken: destTokens.refresh_token,
+            videoId: video.id
+          })
+        });
+
+        let likeData: any = {};
+        try {
+          likeData = await likeRes.json();
+        } catch (_) {}
+
+        if (likeData.newTokens) {
+          setDestTokens(likeData.newTokens);
+          safeStorage.setItem("yt_dest_tokens", JSON.stringify(likeData.newTokens));
+        }
+
+        if (!likeRes.ok) throw new Error(likeData.message || likeData.details || "Failed to like video");
+        
+        updateLikedVideoStatus(video.id, "success");
+        addLog(`✓ Successfully liked video "${video.title}"!`, "success");
+
+      } catch (err: any) {
+        updateLikedVideoStatus(video.id, "failed", err.message || "Network Error");
+        addLog(`❌ Error liking video ${video.title}: ${err.message}`, "error");
+      }
+
+      if (i < likedVideos.length - 1 && isMigratingRef.current) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+
+    setIsMigrating(false);
+    isMigratingRef.current = false;
+    addLog("Liked videos copying finished.", "info");
+  };
+
+  const stopLikedVideosMigration = () => {
+    setIsMigrating(false);
+    isMigratingRef.current = false;
+    addLog("Stopping liked videos copy processes...", "warning");
+  };
+
   const updateSubscriptionStatus = (
     channelId: string,
     status: Subscription["status"],
@@ -817,9 +1120,20 @@ export default function App() {
     );
   };
 
+  const updateLikedVideoStatus = (
+    videoId: string,
+    status: Video["status"],
+    error?: string
+  ) => {
+    setLikedVideos((prev) =>
+      prev.map((v) => (v.id === videoId ? { ...v, status, error } : v))
+    );
+  };
+
   const handleResetStatuses = () => {
     setSubscriptions((prev) => prev.map((s) => ({ ...s, status: "pending", error: undefined })));
     setPlaylists((prev) => prev.map((p) => ({ ...p, status: "pending", error: undefined })));
+    setLikedVideos((prev) => prev.map((v) => ({ ...v, status: "pending", error: undefined })));
     addLog("States reset to pending for all active items.", "info");
   };
 
@@ -846,19 +1160,30 @@ export default function App() {
     });
   }, [playlists, searchQuery, statusFilter]);
 
+  const filteredLikedVideos = useMemo(() => {
+    return likedVideos.filter((v) => {
+      const matchesSearch = v.title.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchesFilter =
+        statusFilter === "all" ||
+        (statusFilter === "selected" && v.selected) ||
+        v.status === statusFilter;
+      return matchesSearch && matchesFilter;
+    });
+  }, [likedVideos, searchQuery, statusFilter]);
+
   const stats = useMemo(() => {
-    const list = activeTab === "subscriptions" ? subscriptions : playlists;
+    const list = activeTab === "subscriptions" ? subscriptions : activeTab === "playlists" ? playlists : likedVideos;
     const total = list.length;
     const selected = list.filter((item) => item.selected).length;
     const success = list.filter((item) => item.status === "success").length;
     // @ts-ignore
-    const skipped = list.filter((item) => item.status === "already_subscribed").length;
+    const skipped = list.filter((item) => item.status === "already_subscribed" || item.status === "already_liked").length;
     const failed = list.filter((item) => item.status === "failed").length;
     const pending = list.filter((item) => item.status === "pending" && item.selected).length;
     const processed = success + skipped + failed;
     const progressPercent = selected > 0 ? Math.round((processed / selected) * 100) : 0;
     return { total, selected, success, skipped, failed, pending, processed, progressPercent };
-  }, [subscriptions, playlists, activeTab]);
+  }, [subscriptions, playlists, likedVideos, activeTab]);
 
   const copyToClipboard = (text: string, label: string) => {
     navigator.clipboard.writeText(text);
@@ -1123,19 +1448,59 @@ export default function App() {
                   >
                     Playlists ({playlists.length})
                   </button>
+                  <button
+                    onClick={() => setActiveTab("liked")}
+                    className={`pb-2 text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer border-b-2 ${
+                      activeTab === "liked" ? "text-slate-800 border-red-600" : "text-slate-400 border-transparent hover:text-slate-600"
+                    }`}
+                  >
+                    Liked Videos ({likedVideos.length})
+                  </button>
                 </div>
                 
                 <div className="flex justify-between items-center mb-4 px-1 shrink-0">
                   <span className="text-xs font-bold uppercase text-slate-400 tracking-wider">
                     Source Queue
                   </span>
-                  {sourceProfile && ((activeTab === "subscriptions" && subscriptions.length > 0) || (activeTab === "playlists" && playlists.length > 0)) && (
-                    <button
-                      onClick={activeTab === "subscriptions" ? handleToggleSelectAll : handleToggleSelectAllPlaylists}
-                      className="text-xs font-semibold text-blue-600 hover:text-blue-800 tracking-wide uppercase cursor-pointer"
-                    >
-                      Select All
-                    </button>
+                  {sourceProfile && ((activeTab === "subscriptions" && subscriptions.length > 0) || (activeTab === "playlists" && playlists.length > 0) || (activeTab === "liked" && likedVideos.length > 0)) && (
+                    <div className="flex items-center gap-3">
+                      {activeTab === "subscriptions" && subscriptions.some(s => s.selected) && (
+                        <button
+                          onClick={handleUnsubscribeAll}
+                          disabled={isUnsubscribingAll}
+                          className="text-xs font-semibold text-red-600 hover:text-red-800 tracking-wide uppercase cursor-pointer disabled:opacity-50 flex items-center gap-1"
+                        >
+                          {isUnsubscribingAll ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                          Unsubscribe Selected
+                        </button>
+                      )}
+                      {activeTab === "playlists" && playlists.some(p => p.selected) && (
+                        <button
+                          onClick={handleDeleteAllPlaylists}
+                          disabled={isDeletingAllPlaylists}
+                          className="text-xs font-semibold text-red-600 hover:text-red-800 tracking-wide uppercase cursor-pointer disabled:opacity-50 flex items-center gap-1"
+                        >
+                          {isDeletingAllPlaylists ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                          Delete Selected
+                        </button>
+                      )}
+                      {activeTab === "liked" && likedVideos.some(v => v.selected) && (
+                        <button
+                          onClick={handleUnlikeAllVideos}
+                          disabled={isUnlikingAllVideos}
+                          className="text-xs font-semibold text-red-600 hover:text-red-800 tracking-wide uppercase cursor-pointer disabled:opacity-50 flex items-center gap-1"
+                        >
+                          {isUnlikingAllVideos ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
+                          Unlike Selected
+                        </button>
+                      )}
+                      <button
+                        onClick={activeTab === "subscriptions" ? handleToggleSelectAll : activeTab === "playlists" ? handleToggleSelectAllPlaylists : handleToggleSelectAllLikedVideos}
+                        className="text-xs font-semibold text-blue-600 hover:text-blue-800 tracking-wide uppercase cursor-pointer"
+                      >
+                        Select All
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -1148,23 +1513,23 @@ export default function App() {
                         Sign in to active accounts to retrieve queue.
                       </p>
                     </div>
-                  ) : (activeTab === "subscriptions" && fetchingSubs && subscriptions.length === 0) || (activeTab === "playlists" && fetchingPlaylists && playlists.length === 0) ? (
+                  ) : (activeTab === "subscriptions" && fetchingSubs && subscriptions.length === 0) || (activeTab === "playlists" && fetchingPlaylists && playlists.length === 0) || (activeTab === "liked" && fetchingLikedVideos && likedVideos.length === 0) ? (
                     <div className="h-full flex flex-col items-center justify-center">
                       <Loader2 className="w-6 h-6 animate-spin text-red-600" />
                       <span className="text-xs text-slate-400 mt-2 font-medium">Fetching Data...</span>
                     </div>
-                  ) : (activeTab === "subscriptions" && subscriptions.length === 0) || (activeTab === "playlists" && playlists.length === 0) ? (
+                  ) : (activeTab === "subscriptions" && subscriptions.length === 0) || (activeTab === "playlists" && playlists.length === 0) || (activeTab === "liked" && likedVideos.length === 0) ? (
                     <div className="h-full flex flex-col items-center justify-center text-center p-6 bg-slate-50 border border-slate-100">
                       <Search className="w-6 h-6 text-slate-300 mb-2" />
                       <p className="text-xs text-slate-400">No records loaded from YouTube.</p>
                     </div>
                   ) : (
-                    (activeTab === "subscriptions" ? filteredSubscriptions : filteredPlaylists).map((item: any) => {
+                    (activeTab === "subscriptions" ? filteredSubscriptions : activeTab === "playlists" ? filteredPlaylists : filteredLikedVideos).map((item: any) => {
                       const id = activeTab === "subscriptions" ? item.channelId : item.id;
                       return (
                       <div
                         key={id}
-                        onClick={() => activeTab === "subscriptions" ? toggleSelect(id) : togglePlaylistSelect(id)}
+                        onClick={() => activeTab === "subscriptions" ? toggleSelect(id) : activeTab === "playlists" ? togglePlaylistSelect(id) : toggleLikedVideoSelect(id)}
                         className={`flex items-center justify-between p-3 border shrink-0 transition select-none cursor-pointer ${
                           item.selected
                             ? "bg-slate-50/80 border-slate-300"
@@ -1191,20 +1556,14 @@ export default function App() {
                             {activeTab === "playlists" && (
                               <span className="text-[10px] text-slate-500 block truncate">{item.itemCount} items</span>
                             )}
+                            {activeTab === "liked" && (
+                              <span className="text-[10px] text-slate-500 block truncate">{item.channelTitle}</span>
+                            )}
                           </div>
                         </div>
 
                         {/* Badges and marks */}
-                        <div className="shrink-0 flex items-center gap-2">
-                          {activeTab === "subscriptions" && (
-                            <button
-                              onClick={(e) => handleUnsubscribeSource(e, item.id, item.title)}
-                              className="text-slate-400 hover:text-red-500 transition-colors p-1 rounded hover:bg-red-50"
-                              title="Unsubscribe"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
+                        <div className="shrink-0 flex items-center">
                           {item.status === "pending" && (
                             <span className="w-2 h-2 rounded-full bg-slate-300"></span>
                           )}
@@ -1216,6 +1575,9 @@ export default function App() {
                           )}
                           {item.status === "already_subscribed" && (
                             <span className="w-2 h-2 rounded-full bg-blue-500" title="Already Subscribed"></span>
+                          )}
+                          {item.status === "already_liked" && (
+                            <span className="w-2 h-2 rounded-full bg-blue-500" title="Already Liked"></span>
                           )}
                           {item.status === "failed" && (
                             <span className="w-2 h-2 rounded-full bg-rose-500" title={item.error}></span>
@@ -1245,6 +1607,16 @@ export default function App() {
                   >
                     {fetchingPlaylists ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
                     Load More Playlists
+                  </button>
+                )}
+                {activeTab === "liked" && nextLikedVideosPageToken && sourceProfile && (
+                  <button
+                    onClick={() => handleFetchLikedVideos(true)}
+                    disabled={fetchingLikedVideos}
+                    className="w-full mt-3 border border-slate-200 bg-slate-50 py-2 hover:bg-slate-100 text-[11px] font-bold uppercase tracking-wider text-slate-500 transition cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    {fetchingLikedVideos ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    Load More Liked Videos
                   </button>
                 )}
               </div>
@@ -1296,13 +1668,15 @@ export default function App() {
 
                 <div className="text-center max-w-xs px-2 mb-4 shrink-0">
                   <h2 className="text-base font-bold text-slate-800 uppercase tracking-wide">
-                    {isMigrating ? `Copying ${activeTab === 'subscriptions' ? 'Subscriptions' : 'Playlists'}...` : "System Idle"}
+                    {isMigrating ? `Copying ${activeTab === 'subscriptions' ? 'Subscriptions' : activeTab === 'playlists' ? 'Playlists' : 'Liked Videos'}...` : "System Idle"}
                   </h2>
                   <p className="text-xs text-slate-400 mt-1 truncate font-mono">
                     {isMigrating && activeTab === "subscriptions" && subscriptions[migrationIndex]
                       ? `Target ID: ${subscriptions[migrationIndex].channelId}`
                       : isMigrating && activeTab === "playlists" && playlists[migrationIndex]
                       ? `Target ID: ${playlists[migrationIndex].id}`
+                      : isMigrating && activeTab === "liked" && likedVideos[migrationIndex]
+                      ? `Target ID: ${likedVideos[migrationIndex].id}`
                       : `Ready to clone ${activeTab}`}
                   </p>
                 </div>
@@ -1329,15 +1703,15 @@ export default function App() {
                 <div className="w-full px-4 space-y-2 shrink-0">
                   {!isMigrating ? (
                     <button
-                      onClick={activeTab === 'subscriptions' ? startMigration : startPlaylistMigration}
+                      onClick={activeTab === 'subscriptions' ? startMigration : activeTab === 'playlists' ? startPlaylistMigration : startLikedVideosMigration}
                       disabled={!destProfile || !sourceProfile || stats.pending === 0}
                       className="w-full py-4 bg-slate-900 text-white font-bold uppercase tracking-[0.2em] shadow-sm hover:bg-black transition-colors rounded-none text-xs disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                     >
-                      Copy {activeTab}
+                      Copy {activeTab === 'liked' ? 'Liked Videos' : activeTab}
                     </button>
                   ) : (
                     <button
-                      onClick={activeTab === 'subscriptions' ? stopMigration : stopPlaylistMigration}
+                      onClick={activeTab === 'subscriptions' ? stopMigration : activeTab === 'playlists' ? stopPlaylistMigration : stopLikedVideosMigration}
                       className="w-full py-4 bg-red-600 text-white font-bold uppercase tracking-[0.2em] shadow-sm hover:bg-red-700 transition-colors rounded-none text-xs cursor-pointer"
                     >
                       Pause Copy Process
@@ -1346,7 +1720,7 @@ export default function App() {
 
                   <button
                     onClick={handleResetStatuses}
-                    disabled={isMigrating || (activeTab === "subscriptions" ? subscriptions.length === 0 : playlists.length === 0)}
+                    disabled={isMigrating || (activeTab === "subscriptions" ? subscriptions.length === 0 : activeTab === "playlists" ? playlists.length === 0 : likedVideos.length === 0)}
                     className="w-full py-2 border border-slate-200 hover:border-slate-350 bg-white text-slate-500 hover:text-slate-800 font-bold uppercase tracking-wider text-[10px] transition rounded-none disabled:opacity-45 cursor-pointer"
                   >
                     Reset Status Indicators
@@ -1357,7 +1731,7 @@ export default function App() {
               {/* Progress dynamic percentage bars */}
               <div className="w-full bg-white border border-slate-200 p-5 shrink-0 select-none">
                 <div className="flex justify-between text-[10px] font-bold uppercase text-slate-400 tracking-wider mb-2">
-                  <span>{activeTab === 'subscriptions' ? 'Subscription' : 'Playlist'} Copy Progress</span>
+                  <span>{activeTab === 'subscriptions' ? 'Subscription' : activeTab === 'playlists' ? 'Playlist' : 'Liked Videos'} Copy Progress</span>
                   <span>
                     {stats.processed} / {stats.selected} Completed
                   </span>
